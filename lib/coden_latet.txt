@@ -1,0 +1,595 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:camera/camera.dart';
+import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+import 'package:tflite_flutter/tflite_flutter.dart';
+import 'dart:typed_data';
+import 'package:image/image.dart' as img;
+
+late List<CameraDescription> cameras;
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  cameras = await availableCameras();
+
+  // 🔹 Forzar modo pantalla completa
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  runApp(const MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'Scan Face RD',
+      theme: ThemeData.dark(useMaterial3: true).copyWith(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.cyanAccent),
+      ),
+      home: const FaceScanPage(),
+    );
+  }
+}
+
+class FaceScanPage extends StatefulWidget {
+  const FaceScanPage({super.key});
+
+  @override
+  State<FaceScanPage> createState() => _FaceScanPageState();
+}
+
+class _FaceScanPageState extends State<FaceScanPage>
+    with SingleTickerProviderStateMixin {
+  CameraController? cameraController;
+  late FaceDetector faceDetector;
+  Interpreter? interpreterAgeGender;
+  Interpreter? interpreterEmotions;
+
+  String age = "---";
+  String gender = "---";
+  String ethnicity = "---";
+  String emotion = "---";
+  bool faceDetected = false;
+
+  bool isProcessing = false;
+  bool _isCameraInitialized = false;
+  bool _modelsLoaded = false;
+  bool _isSwitchingCamera = false;
+  int _cameraIndex = 0;
+  InputImageRotation _rotation = InputImageRotation.rotation0deg;
+
+  late AnimationController _scanAnimController;
+
+  @override
+  void initState() {
+    super.initState();
+    _scanAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 2),
+    )..repeat(reverse: true);
+    _initializeCamera();
+    _initializeFaceDetector();
+    _loadModels();
+  }
+
+  Future<void> _initializeCamera() async {
+    if (cameraController != null) {
+      if (cameraController!.value.isStreamingImages) {
+        await cameraController!.stopImageStream();
+      }
+      await cameraController!.dispose();
+    }
+
+    final camera = cameras[_cameraIndex];
+    _rotation = _rotationFromCamera(camera);
+
+    cameraController = CameraController(
+      camera,
+      ResolutionPreset.high,
+      enableAudio: false,
+    );
+    try {
+      await cameraController!.initialize();
+      if (!mounted) return;
+
+      setState(() => _isCameraInitialized = true);
+      if (_modelsLoaded) _startImageStream();
+    } catch (e) {
+      debugPrint("❌ Error inicializando cámara: $e");
+    }
+  }
+
+  Future<void> _switchCamera() async {
+    if (cameras.length < 2 || _isSwitchingCamera) return;
+
+    _isSwitchingCamera = true;
+    if (mounted) setState(() {});
+
+    try {
+      if (cameraController != null) {
+        if (cameraController!.value.isStreamingImages) {
+          await cameraController!.stopImageStream();
+        }
+        await cameraController!.dispose();
+      }
+    } catch (_) {}
+
+    _cameraIndex = (_cameraIndex + 1) % cameras.length;
+    cameraController = null;
+    _isCameraInitialized = false;
+    if (mounted) setState(() {});
+
+    // 🔹 Espera más para asegurar que Android libere la cámara vieja
+    await Future.delayed(const Duration(milliseconds: 800));
+
+    await _initializeCamera();
+
+    _isSwitchingCamera = false;
+    if (mounted) setState(() {});
+  }
+
+  InputImageRotation _rotationFromCamera(CameraDescription camera) {
+    switch (camera.sensorOrientation) {
+      case 90:
+        return InputImageRotation.rotation90deg;
+      case 180:
+        return InputImageRotation.rotation180deg;
+      case 270:
+        return InputImageRotation.rotation270deg;
+      case 0:
+      default:
+        return InputImageRotation.rotation0deg;
+    }
+  }
+
+  void _initializeFaceDetector() {
+    final options = FaceDetectorOptions(
+      performanceMode: FaceDetectorMode.accurate,
+    );
+    faceDetector = FaceDetector(options: options);
+  }
+
+  Future<void> _loadModels() async {
+    try {
+      interpreterAgeGender = await Interpreter.fromAsset(
+        'assets/models/model_age_gender.tflite',
+      );
+      interpreterEmotions = await Interpreter.fromAsset(
+        'assets/models/model_emotions_deep.tflite',
+      );
+      _modelsLoaded = true;
+      if (_isCameraInitialized) _startImageStream();
+    } catch (e) {
+      debugPrint("❌ Error cargando modelos: $e");
+    }
+  }
+
+  void _startImageStream() {
+    if (cameraController == null ||
+        !cameraController!.value.isInitialized ||
+        cameraController!.value.isStreamingImages)
+      return;
+
+    cameraController!.startImageStream((CameraImage image) async {
+      if (isProcessing) return;
+      isProcessing = true;
+
+      try {
+        final allBytes = <int>[];
+        for (Plane plane in image.planes) {
+          allBytes.addAll(plane.bytes);
+        }
+
+        final inputImage = InputImage.fromBytes(
+          bytes: Uint8List.fromList(allBytes),
+          metadata: InputImageMetadata(
+            size: Size(image.width.toDouble(), image.height.toDouble()),
+            rotation: _rotation,
+            format: InputImageFormat.nv21,
+            bytesPerRow: image.planes[0].bytesPerRow,
+          ),
+        );
+
+        final faces = await faceDetector.processImage(inputImage);
+        setState(() => faceDetected = faces.isNotEmpty);
+        if (faces.isNotEmpty) await _processDetectedFace(image, faces.first);
+      } catch (e) {
+        debugPrint('❌ Error detección: $e');
+      } finally {
+        isProcessing = false;
+      }
+    });
+  }
+
+  Future<void> _processDetectedFace(CameraImage image, Face face) async {
+    try {
+      final bbox = face.boundingBox;
+      int x = bbox.left.toInt().clamp(0, image.width - 1);
+      int y = bbox.top.toInt().clamp(0, image.height - 1);
+      int w = bbox.width.toInt().clamp(1, image.width - x);
+      int h = bbox.height.toInt().clamp(1, image.height - y);
+
+      final yBytes = image.planes[0].bytes;
+      final imgRaw = img.Image.fromBytes(
+        width: image.width,
+        height: image.height,
+        bytes: yBytes.buffer,
+        numChannels: 1,
+      );
+
+      final crop = img.copyCrop(imgRaw, x: x, y: y, width: w, height: h);
+      final gray = img.grayscale(crop);
+      final resized = img.copyResize(gray, width: 48, height: 48);
+      final input = _prepareInput(resized);
+
+      final inputFlat = Float32List(48 * 48);
+      int idx = 0;
+      for (int i = 0; i < 48; i++) {
+        for (int j = 0; j < 48; j++) {
+          inputFlat[idx++] = input[0][i][j][0];
+        }
+      }
+
+      final inputTensor = interpreterAgeGender!.getInputTensor(0);
+      inputTensor.setTo(inputFlat);
+      interpreterAgeGender!.invoke();
+
+      final outputTensor0 = interpreterAgeGender!.getOutputTensor(0);
+      final outputTensor1 = interpreterAgeGender!.getOutputTensor(1);
+
+      final outG = Float32List.view(outputTensor0.data.buffer);
+      final outA = Float32List.view(outputTensor1.data.buffer);
+
+      final isMale = outG[1] > outG[0];
+      double rawAge = outA[0];
+      if (rawAge > 120) rawAge /= 10;
+      final ageResult = rawAge.clamp(1, 100);
+
+      final outE = List.generate(1, (_) => List<double>.filled(7, 0.0));
+      interpreterEmotions!.run(input, outE);
+      final maxEmoIdx = outE[0].indexOf(
+        outE[0].reduce((a, b) => a > b ? a : b),
+      );
+      final emotionLabels = [
+        'angry',
+        'disgust',
+        'fear',
+        'happy',
+        'neutral',
+        'sad',
+        'surprise',
+      ];
+      final emotionResult = emotionLabels[maxEmoIdx];
+
+      setState(() {
+        age = "${ageResult.toInt()}-${(ageResult.toInt() + 7)}";
+        gender = isMale ? "HOMBRE" : "MUJER";
+        emotion = emotionResult.toUpperCase();
+        ethnicity = "CAUCASIAN";
+      });
+    } catch (e) {
+      debugPrint("❌ Procesamiento error: $e");
+    }
+  }
+
+  List<List<List<List<double>>>> _prepareInput(img.Image image) {
+    return [
+      List.generate(
+        48,
+        (y) => List.generate(48, (x) => [image.getPixelSafe(x, y).r / 255.0]),
+      ),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      extendBody: true,
+      body: Stack(
+        alignment: Alignment.center,
+        children: [
+          // 🎥 Cámara con transición fade (y centrado visual)
+          AnimatedOpacity(
+            opacity: _isSwitchingCamera ? 0 : 1,
+            duration: const Duration(milliseconds: 350),
+            child: (cameraController == null || !_isCameraInitialized)
+                ? const Center(
+                    child: CircularProgressIndicator(color: Colors.cyanAccent),
+                  )
+                : Transform.translate(
+                    offset: const Offset(
+                      0,
+                      -40,
+                    ), // 🔹 Sube ligeramente el preview
+                    child: _buildCameraPreview(),
+                  ),
+          ),
+
+          // 🔹 Overlay del escaneo (círculo animado)
+          if (faceDetected)
+            Positioned(
+              top: MediaQuery.of(context).size.height * 0.23,
+              left:
+                  (MediaQuery.of(context).size.width - 240) /
+                  2, // 🔹 Centra el círculo
+              child: AnimatedBuilder(
+                animation: _scanAnimController,
+                builder: (context, _) {
+                  return CustomPaint(
+                    painter: _ScanCirclePainter(
+                      progress: _scanAnimController.value,
+                    ),
+                    size: const Size(240, 240),
+                  );
+                },
+              ),
+            ),
+
+          // 🔹 Título + botón configuración (fijo en el borde superior)
+          Positioned(
+            top: MediaQuery.of(context).viewPadding.top + 8,
+            left: 0,
+            right: 0,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    "SCAN FACE RD",
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 26,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 1.4,
+                    ),
+                  ),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: Colors.black.withOpacity(0.4),
+                      shape: BoxShape.circle,
+                    ),
+                    child: IconButton(
+                      icon: const Icon(
+                        Icons.settings,
+                        color: Colors.cyanAccent,
+                      ),
+                      onPressed: () {},
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          // 🔹 Botón lateral (cambio de cámara)
+          Positioned(
+            top: MediaQuery.of(context).size.height * 0.40,
+            right: 18,
+            child: FloatingActionButton.small(
+              heroTag: "flip",
+              backgroundColor: Colors.black45,
+              elevation: 2,
+              onPressed: _switchCamera,
+              child: const Icon(
+                Icons.flip_camera_android,
+                color: Colors.cyanAccent,
+              ),
+            ),
+          ),
+
+          // 🔹 Tarjetas de resultados
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.of(context).viewPadding.bottom + 115,
+                left: 16,
+                right: 16,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      _buildInfoCard('AGE', age),
+                      _buildInfoCard('SEX', gender),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      _buildInfoCard('ETHNICITY', ethnicity),
+                      _buildInfoCard('EMOTION', emotion),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          // 🔹 Barra inferior flotante
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: Container(
+              margin: EdgeInsets.only(
+                bottom: MediaQuery.of(context).viewPadding.bottom + 8,
+              ),
+              height: 80,
+              decoration: BoxDecoration(
+                color: Colors.black.withOpacity(0.9),
+                borderRadius: BorderRadius.circular(16),
+                border: const Border(
+                  top: BorderSide(color: Colors.cyanAccent, width: 1),
+                ),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.image_outlined),
+                    color: Colors.cyanAccent,
+                    iconSize: 28,
+                    onPressed: () {},
+                  ),
+                  Container(
+                    decoration: const BoxDecoration(
+                      color: Colors.cyanAccent,
+                      shape: BoxShape.circle,
+                    ),
+                    padding: const EdgeInsets.all(14),
+                    child: const Icon(
+                      Icons.camera_alt,
+                      color: Colors.black,
+                      size: 30,
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.history),
+                    color: Colors.cyanAccent,
+                    iconSize: 28,
+                    onPressed: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // Reemplaza la parte del CameraPreview por esto:
+  Widget _buildCameraPreview() {
+    if (_isSwitchingCamera ||
+        cameraController == null ||
+        !_isCameraInitialized) {
+      return const Center(
+        child: CircularProgressIndicator(color: Colors.cyanAccent),
+      );
+    }
+
+    if (!cameraController!.value.isInitialized) {
+      return const SizedBox.shrink();
+    }
+
+    return IgnorePointer(
+      ignoring: true,
+      child: Transform.translate(
+        offset: const Offset(0, -40),
+        child: Stack(
+          children: [
+            CameraPreview(cameraController!),
+            Align(
+              alignment: Alignment.bottomCenter,
+              child: Container(
+                height: MediaQuery.of(context).size.height * 0.35,
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Colors.black, Colors.black87],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInfoCard(String label, String value) {
+    return Expanded(
+      child: Container(
+        margin: const EdgeInsets.symmetric(horizontal: 8),
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          border: Border.all(color: Colors.cyanAccent, width: 1.5),
+          borderRadius: BorderRadius.circular(12),
+          gradient: LinearGradient(
+            colors: [Colors.black, Colors.cyanAccent.withOpacity(0.05)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.cyanAccent.withOpacity(0.25),
+              blurRadius: 8,
+              spreadRadius: 1,
+            ),
+          ],
+        ),
+        child: Column(
+          children: [
+            Text(
+              label,
+              style: const TextStyle(
+                color: Colors.cyanAccent,
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              value,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _scanAnimController.dispose();
+    if (cameraController?.value.isStreamingImages ?? false) {
+      cameraController?.stopImageStream();
+    }
+    cameraController?.dispose();
+    faceDetector.close();
+    interpreterAgeGender?.close();
+    interpreterEmotions?.close();
+    super.dispose();
+  }
+}
+
+// === Animación circular ===
+class _ScanCirclePainter extends CustomPainter {
+  final double progress;
+  _ScanCirclePainter({required this.progress});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final circle = Paint()
+      ..color = Colors.cyanAccent.withOpacity(0.6)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2;
+
+    final line = Paint()
+      ..color = Colors.cyanAccent
+      ..strokeWidth = 2;
+
+    final center = Offset(size.width / 2, size.height / 2);
+    canvas.drawCircle(center, size.width / 2, circle);
+
+    final y = progress * size.height;
+    canvas.drawLine(
+      Offset(center.dx - size.width / 2, y),
+      Offset(center.dx + size.width / 2, y),
+      line,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ScanCirclePainter oldDelegate) => true;
+}
